@@ -16,6 +16,7 @@ RUN_SECONDS = int(os.environ.get("RUN_SECONDS") or 0)
 # 몇 초마다 확인할지 (너무 짧으면 차단당할 수 있어서 최소 10초)
 POLL_SECONDS = max(10, int(os.environ.get("POLL_SECONDS") or 30))
 
+FMT = 2                                       # 기록 형식 번호 (본문 읽는 방식이 바뀌면 올림)
 MAX_CHUNKS = 3                                # 링크 내용이 길 때 최대 몇 개 메시지로 나눠 보낼지
 STATE_FILE = "sent.json"
 HEADERS = {"User-Agent": "Mozilla/5.0"}
@@ -59,8 +60,13 @@ def fetch_posts():
     return posts[-WATCH_LATEST:]
 
 
+BLOCK_TAGS = ["p", "div", "li", "ul", "ol", "dl", "dt", "dd", "tr", "table", "thead", "tbody",
+              "h1", "h2", "h3", "h4", "h5", "h6", "section", "article", "header", "footer",
+              "blockquote", "pre", "hr", "form", "nav"]
+
+
 def read_page(url):
-    """페이지를 읽어 (메타정보, 줄 목록)을 돌려줍니다."""
+    """페이지를 읽어 (메타정보, 제목찾기용 줄, 본문용 줄)을 돌려줍니다."""
     res = requests.get(url, headers=HEADERS, timeout=15)
     res.raise_for_status()
     soup = BeautifulSoup(res.text, "html.parser")
@@ -80,13 +86,29 @@ def read_page(url):
         if src:
             img.replace_with(f"\n[이미지] {src}\n")
 
-    lines = [l.strip() for l in soup.get_text("\n").splitlines()]
-    return info, [l for l in lines if l]
+    # 제목 찾기용: 태그마다 줄을 나눈 잘게 쪼갠 줄
+    fine = [l.strip() for l in soup.get_text("\n").splitlines()]
+    fine = [l for l in fine if l]
+
+    # 본문용: 줄바꿈은 문단(블록) 태그와 <br> 에서만. 굵은 글씨·색 글씨 같은 인라인 태그에서는 이어 붙임
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for cell in soup.find_all(["td", "th"]):  # 표는 칸 사이를 ' | ' 로 구분
+        cell.insert_after(" | ")
+    for tag in soup.find_all(BLOCK_TAGS):
+        tag.insert_before("\n")
+        tag.insert_after("\n")
+    blocks = []
+    for l in soup.get_text("").splitlines():
+        l = re.sub(r"[ \t\u00a0]+", " ", l).strip().strip("|").strip()
+        if l:
+            blocks.append(l)
+    return info, fine, blocks
 
 
 def find_body(lines):
     """넥슨 글 페이지에서 본문 줄만 뽑습니다: '추천수' 줄 다음 ~ '추천하기' 버튼 앞. 못 찾으면 None."""
-    start = next((i + 1 for i, l in enumerate(lines) if l.startswith("추천수")), None)
+    start = next((i + 1 for i, l in enumerate(lines) if "추천수" in l), None)
     end = next((i for i in range(len(lines) - 1, -1, -1) if "추천하기" in lines[i]), None)
     if start is None or end is None or end <= start:
         return None
@@ -111,7 +133,7 @@ def find_title(lines):
 
 def fetch_body(url):
     """글 본문을 글자로 뽑아냅니다. (조회수·추천수·댓글처럼 계속 바뀌는 부분은 뺍니다)"""
-    _, lines = read_page(url)
+    _, _, lines = read_page(url)
     body = find_body(lines)
     if body is None:
         print("  (본문 구간을 못 찾아 페이지 전체 글자로 비교합니다)")
@@ -168,11 +190,11 @@ def split_text(text, limit):
 
 def post_link(url):
     """링크 하나를 읽어서 그 내용을 디스코드에 올립니다."""
-    info, lines = read_page(url)
+    info, fine, lines = read_page(url)
     body = find_body(lines) if "nexon.com" in url else None
 
     if body:                                  # 넥슨 글: 제목 + 본문 전체(길면 앞부분)
-        title = find_title(lines) or info["title"] or url
+        title = find_title(fine) or info["title"] or url
         text = "\n".join(body)
         image = ""
     else:                                     # 그 밖의 링크: 제목 + 요약 + 대표 이미지
@@ -253,13 +275,13 @@ def handle_post(state, sn, url, title, first_run):
         if not first_run:                     # 첫 실행 때는 기록만 하고 보내지 않음
             send(title, url, "new")
             print("새 글 전송:", title)
-        state[sn] = {"title": title, "hash": h, "text": body}
+        state[sn] = {"title": title, "hash": h, "text": body, "fmt": FMT}
         return True
 
     # 2) 예전 형식 기록: 알림 없이 새 형식으로만 채워 넣기
-    if old.get("legacy"):
+    if old.get("legacy") or old.get("fmt") != FMT:
         if h:
-            state[sn] = {"title": title, "hash": h, "text": body}
+            state[sn] = {"title": title, "hash": h, "text": body, "fmt": FMT}
             return True
         return False
 
@@ -278,7 +300,8 @@ def handle_post(state, sn, url, title, first_run):
 
     new = {"title": title,
            "hash": h or old.get("hash"),
-           "text": body if h else old.get("text")}
+           "text": body if h else old.get("text"),
+           "fmt": FMT}
     if new != old:
         state[sn] = new
         return True
